@@ -1,0 +1,60 @@
+# DaemonSet: 在每个节点上把 DO Spaces bucket rs-hpc 用 rclone mount 挂到 /mnt/ds
+# 供 Slurm 的 login/worker pod 通过 hostPath + mountPropagation 拿到共享 /shared
+# 依据 ~/work/slurm/advanced-roce.md 第 2 节（裸金属版），K8S 化改动：
+#   - fuse 挂载跑在特权 pod 里，hostPath /mnt/ds 用 Bidirectional 传播，挂载对宿主机和后续 pod 可见
+#   - rclone.conf 从 Secret rclone-config 挂入（密钥不进仓库）
+#   - 需要容忍 GPU 节点污点（nvidia.com/gpu / amd.com/gpu NoSchedule）
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rclone-ds
+  namespace: kube-system      # 集群基础设施（与 ssh-pubkey-installer、multus 同级）；
+                              # 放 slurm ns 会在删该 ns 时被连带删除，与消费方（第 5 章）的生命周期解耦
+  labels:
+    app: rclone-ds
+spec:
+  selector:
+    matchLabels:
+      app: rclone-ds
+  template:
+    metadata:
+      labels:
+        app: rclone-ds
+    spec:
+      tolerations:
+        - operator: Exists          # 覆盖 GPU 节点污点
+      hostPID: true                # fuse /dev/fuse 与挂载传播需要
+      containers:
+        - name: rclone
+          image: rclone/rclone:1.71.2
+          command: ["rclone", "mount", "ds:rs-hpc", "/mnt/ds"]
+          args:
+            - --vfs-cache-mode=writes
+            - --vfs-write-back=1s
+            - --dir-cache-time=5s
+            - --umask=000                   # 0755 之上不再遮蔽（原 022 会把 exec 位剥掉，7.4 ④ 实测）
+            - --file-perms=0755             # 文件带执行位：/shared 上编译的二进制可直接 exec
+            - --dir-perms=0775
+            - --allow-other         # 其他 pod（非挂载者）要能访问 fuse 挂载
+            - --allow-non-empty
+            - --log-level=INFO
+          securityContext:
+            privileged: true        # fuse mount + 传播需要
+          volumeMounts:
+            - name: mnt-ds
+              mountPath: /mnt/ds
+              mountPropagation: Bidirectional
+            - name: rclone-config
+              mountPath: /root/.config/rclone
+              readOnly: true
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 1Gi}
+      volumes:
+        - name: mnt-ds
+          hostPath:
+            path: /mnt/ds           # kubelet 自动创建宿主机目录
+            type: DirectoryOrCreate
+        - name: rclone-config
+          secret:
+            secretName: rclone-config

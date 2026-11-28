@@ -1,0 +1,48 @@
+# 临时验证 pod：CPU 节点与 AMD GPU 节点各一个，
+# 通过 hostPath + HostToContainer 读节点上的 /mnt/ds（rclone fuse 挂载）
+# 验证互相可见后删除（见 basic.md 第 2 章）
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ds-test-cpu
+  namespace: default
+  labels: {app: ds-test}
+spec:
+  nodeSelector:
+    doks.digitalocean.com/node-pool: rs-cpu-pool
+  containers:
+    - name: busybox
+      image: busybox:1.36
+      command: ["sh", "-c", "echo cpu-$(hostname) > /mnt/ds/ds-test-cpu.txt; sleep 600"]
+      volumeMounts:
+        - name: mnt-ds
+          mountPath: /mnt/ds
+          mountPropagation: HostToContainer
+      resources: {requests: {cpu: 50m}, limits: {memory: 64Mi}}
+  volumes:
+    - name: mnt-ds
+      hostPath: {path: /mnt/ds, type: Directory}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ds-test-amd
+  namespace: default
+  labels: {app: ds-test}
+spec:
+  nodeSelector:
+    doks.digitalocean.com/gpu-brand: amd
+  tolerations:
+    - {key: amd.com/gpu, operator: Exists}
+  containers:
+    - name: busybox
+      image: busybox:1.36
+      command: ["sh", "-c", "echo amd-$(hostname) > /mnt/ds/ds-test-amd.txt; sleep 600"]
+      volumeMounts:
+        - name: mnt-ds
+          mountPath: /mnt/ds
+          mountPropagation: HostToContainer
+      resources: {requests: {cpu: 50m}, limits: {memory: 64Mi}}
+  volumes:
+    - name: mnt-ds
+      hostPath: {path: /mnt/ds, type: Directory}

@@ -1,0 +1,233 @@
+# DRA 测试负载（合并版，四文档）：两种 claim 写法 + 两个负载，一次部署
+#
+# “四文档”= 一个 YAML 文件用 --- 分隔装 4 个 K8s 对象（互相独立、不共享内容，
+# YAML anchor 不跨文档）：
+#   文档 1  gpu-claim-template     写法 A 的模板
+#   文档 2  gpu-claim-2-template   写法 B 的模板
+#   文档 3  server-mi325x8-1       负载 A（引用文档 1）
+#   文档 4  server-mi325x8-2       负载 B（引用文档 2）
+# kubectl apply -f 本文件 一次部署四对象；删除同文件一次回收。
+# 合并的意图：A/B 是互为对照的实验单元（同 Pod 定义、不同 claim 写法），
+# 拆开部署会丢"同时跑"的语义。
+#
+#   - 写法 A（单请求 + selector）：gpu-4-numa-0 → 语义强制 NUMA 0 整域（GPU 0/1/2/3）
+#   - 写法 B（三请求混合 + 纯约束）：gpu-2a(2卡) + gpu-1b + gpu-1c，约束只保证
+#     "四卡同 NUMA"（同值匹配，不指定域）——落点靠环境推断：
+#       ① slice 顺序 NUMA 1 在前（gpu-32-160 起），B 先调度自然取 NUMA 1；
+#       ② A 已语义占用 NUMA 0，B 后调度只剩 NUMA 1 可满足约束
+#     两种顺序都收敛到 A=NUMA0 / B=NUMA1，但注意：B 的域归属是推断而非保证——
+#     若需语义强制 NUMA 1，给 gpu-2a 加 numaNode==1 selector 即可
+#     （锚定+传导组合拳：constraint 无值过滤，GA schema 仅 match/distinct/requests）
+#   两套 4 卡可同时跑：GPU 池 8 卡恰好分完；网卡是 ipvlan 虚拟子接口（多 Pod 共享，
+#   各建自己的子接口——这正是 ipvlan 相对 host-device 的价值，basic2 第 2 章）
+#   每个 StatefulSet 一个 vLLM（TP=4），RDMA 额度/共享存储均各自申请
+# 写法规则详见 basic2 3.2 / concepts2 2.1
+---
+# ═══ 写法 A 的模板：单请求 + selector ═══
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-claim-template
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu-4-numa-0
+          exactly:
+            deviceClassName: gpu.amd.com
+            allocationMode: ExactCount
+            count: 4                     # NUMA 0 整域（GPU 0/1/2/3）
+            selectors:
+              - cel: { expression: 'device.attributes["gpu.amd.com"].numaNode == 0' }
+---
+# ═══ 写法 B 的模板：三请求混合（1×2 卡 + 2×1 卡）+ constraint ═══
+# 同一个 claim 里请求粒度可以不同——约束按名引用所有请求，仍要求四卡同 NUMA
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-claim-2-template
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu-2a                 # 请求 1：一次要 2 块
+          exactly:
+            deviceClassName: gpu.amd.com
+            allocationMode: ExactCount
+            count: 2
+        - name: gpu-1b                 # 请求 2：单卡（slot b）
+          exactly:
+            deviceClassName: gpu.amd.com
+            allocationMode: ExactCount
+            count: 1
+        - name: gpu-1c                 # 请求 3：单卡（slot c）
+          exactly:
+            deviceClassName: gpu.amd.com
+            allocationMode: ExactCount
+            count: 1
+      constraints:
+        # 约束本职：跨请求关系——三个请求（共 4 卡）必须同 NUMA。
+        # 注意 GA 的 constraint 无值过滤（仅 match/distinct/requests），
+        # 只保证"同值"不指定域；落点推断见文件头（需强制时给 gpu-2a 加 selector）
+        - matchAttribute: gpu.amd.com/numaNode
+          requests: ["gpu-2a", "gpu-1b", "gpu-1c"]
+---
+# ═══ 负载 A：server-1（消费写法 A）═══
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: server-mi325x8-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: server-1
+  template:
+    metadata:
+      labels:
+        app: server-1
+      annotations:
+        # ipvlan：每 Pod 在 fabricX 上创建自己的虚拟子接口（网卡共享不迁移）；
+        # IP 由 Whereabouts 从 192.168.100-107.0/24 发放
+        k8s.v1.cni.cncf.io/networks: >-
+          ipvlan-fabric0@fabric0,
+          ipvlan-fabric1@fabric1,
+          ipvlan-fabric2@fabric2,
+          ipvlan-fabric3@fabric3,
+          ipvlan-fabric4@fabric4,
+          ipvlan-fabric5@fabric5,
+          ipvlan-fabric6@fabric6,
+          ipvlan-fabric7@fabric7
+    spec:
+      nodeSelector: { doks.digitalocean.com/gpu-brand: amd }
+      tolerations:
+        - { key: amd.com/gpu, operator: Exists, effect: NoSchedule }
+      # gpus 是 Pod spec 内部引用名——不进集群、可跨 YAML 重名（防冲突靠 <pod名>-<hash>）
+      resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: gpu-claim-template
+      volumes:
+        - name: hf-cache
+          hostPath: { path: /root/.cache/huggingface, type: DirectoryOrCreate }
+        - name: mnt-ds
+          hostPath: { path: /mnt/ds, type: Directory }
+        - name: dshm
+          emptyDir: { medium: Memory, sizeLimit: 128Gi }
+      containers:
+        - name: server
+          image: vllm/vllm-openai-rocm:v0.21.0
+          imagePullPolicy: Always
+          ports:
+            - { containerPort: 8000, name: http }
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+             set -ex
+             apt update && apt install -y iproute2 iputils-ping infiniband-diags ibverbs-utils
+             # TP 数必须与 GPU 数一致（claim 4 卡 → TP=4）
+             # gpu-memory-utilization 0.6：KV 池上限 60% 显存——与负载 B 的 80% 错开，
+             # 节点侧 amd-smi 一眼区分两个 vLLM（~152GB vs ~202GB/卡）
+             vllm serve Qwen/Qwen3-8B \
+                --no-enable-prefix-caching \
+                --tensor-parallel-size 4 \
+                --gpu-memory-utilization 0.6 \
+                --host 0.0.0.0
+             exec sleep infinity
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          volumeMounts:
+            - { name: hf-cache, mountPath: /root/.cache/huggingface }
+            - { name: mnt-ds, mountPath: /shared, mountPropagation: HostToContainer }
+            - { name: dshm, mountPath: /dev/shm }
+          resources:
+            # RDMA 仍是 device-plugin 额度（只写 limits 即可，扩展资源 requests≡limits）
+            limits:
+              rdma/fabric0: 10
+              rdma/fabric1: 10
+              rdma/fabric2: 10
+              rdma/fabric3: 10
+              rdma/fabric4: 10
+              rdma/fabric5: 10
+              rdma/fabric6: 10
+              rdma/fabric7: 10
+            claims:
+              - name: gpus
+---
+# ═══ 负载 B：server-2（消费写法 B；Pod 定义与 A 相同，仅模板不同）═══
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: server-mi325x8-2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: server-2
+  template:
+    metadata:
+      labels:
+        app: server-2
+      annotations:
+        k8s.v1.cni.cncf.io/networks: >-
+          ipvlan-fabric0@fabric0,
+          ipvlan-fabric1@fabric1,
+          ipvlan-fabric2@fabric2,
+          ipvlan-fabric3@fabric3,
+          ipvlan-fabric4@fabric4,
+          ipvlan-fabric5@fabric5,
+          ipvlan-fabric6@fabric6,
+          ipvlan-fabric7@fabric7
+    spec:
+      nodeSelector: { doks.digitalocean.com/gpu-brand: amd }
+      tolerations:
+        - { key: amd.com/gpu, operator: Exists, effect: NoSchedule }
+      resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: gpu-claim-2-template
+      volumes:
+        - name: hf-cache
+          hostPath: { path: /root/.cache/huggingface, type: DirectoryOrCreate }
+        - name: mnt-ds
+          hostPath: { path: /mnt/ds, type: Directory }
+        - name: dshm
+          emptyDir: { medium: Memory, sizeLimit: 128Gi }
+      containers:
+        - name: server
+          image: vllm/vllm-openai-rocm:v0.21.0
+          imagePullPolicy: Always
+          ports:
+            - { containerPort: 8000, name: http }
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+             set -ex
+             apt update && apt install -y iproute2 iputils-ping infiniband-diags ibverbs-utils
+             # TP=4 对应消费的 4 块卡（gpu-2a + gpu-1b + gpu-1c）
+             # gpu-memory-utilization 0.8：KV 池上限 80% 显存（与负载 A 的 60% 错开便于区分）
+             vllm serve Qwen/Qwen3-8B \
+                --no-enable-prefix-caching \
+                --tensor-parallel-size 4 \
+                --gpu-memory-utilization 0.8 \
+                --host 0.0.0.0
+             exec sleep infinity
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          volumeMounts:
+            - { name: hf-cache, mountPath: /root/.cache/huggingface }
+            - { name: mnt-ds, mountPath: /shared, mountPropagation: HostToContainer }
+            - { name: dshm, mountPath: /dev/shm }
+          resources:
+            limits:
+              rdma/fabric0: 10
+              rdma/fabric1: 10
+              rdma/fabric2: 10
+              rdma/fabric3: 10
+              rdma/fabric4: 10
+              rdma/fabric5: 10
+              rdma/fabric6: 10
+              rdma/fabric7: 10
+            claims:
+              # 省略 request：消费全部请求（gpu-2a + gpu-1b + gpu-1c = 4 卡）
+              - name: gpus

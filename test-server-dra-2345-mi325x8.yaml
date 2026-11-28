@@ -1,0 +1,114 @@
+# DRA 测试负载（GPU 2/3/4/5 精确点名版）：基于 test-server-dra-mi325x8.yaml
+#
+# 本清单演示跨 NUMA 精确选卡——8 卡里点名 GPU 2/3/4/5：
+#   GPU 2 → NUMA 0, BDF 0000:93:00.0, pcieRoot pci0000:90
+#   GPU 3 → NUMA 0, BDF 0000:9b:00.0, pcieRoot pci0000:98
+#   GPU 4 → NUMA 1, BDF 0000:a3:00.0, pcieRoot pci0000:a0
+#   GPU 5 → NUMA 1, BDF 0000:ab:00.0, pcieRoot pci0000:a8
+#
+# 写法：单请求 count:4 + 标准组 pcieRoot 的 in 列表——每卡 PCIe 根唯一
+#（8 卡 8 根，basic2 3.3），点名根 = 点名卡。这是唯一能精确到卡的 CEL 写法
+#（numaNode 只能选域，device.name 字段在 CEL 环境中不存在）。
+#
+# 注意：四卡跨两个 NUMA 域，与"同域约束"互斥——本清单不能加 numaNode 约束
+#（加了对 NUMA 域求同值必然失败 cannot allocate all claims）。
+#
+# 其余（ipvlan 网络 / RDMA 额度 / 共享存储 / toleration / vLLM）与合并版相同；
+# 写法规则详见 basic2 3.1 / concepts2 2.1
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-claim-2345-template
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu-4-pcie-picked       # 语义化命名：4 卡、按 PCIe 点名（GPU 2/3/4/5）
+          exactly:
+            deviceClassName: gpu.amd.com
+            allocationMode: ExactCount
+            count: 4                     # 恰好对应 in 列表里的 4 个根
+            selectors:
+              - cel:
+                  # 标准组嵌套写法（本构建实测正确形式）：
+                  # in 列表 = 4 个根 = GPU 2/3/4/5 精确点名
+                  expression: 'device.attributes["resource.kubernetes.io"].pcieRoot in ["pci0000:90", "pci0000:98", "pci0000:a0", "pci0000:a8"]'
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: server-mi325x8-2345
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: server-2345
+  template:
+    metadata:
+      labels:
+        app: server-2345
+      annotations:
+        # ipvlan：每 Pod 在 fabricX 上创建自己的虚拟子接口（网卡共享不迁移）；
+        # IP 由 Whereabouts 从 192.168.100-107.0/24 发放
+        k8s.v1.cni.cncf.io/networks: >-
+          ipvlan-fabric0@fabric0,
+          ipvlan-fabric1@fabric1,
+          ipvlan-fabric2@fabric2,
+          ipvlan-fabric3@fabric3,
+          ipvlan-fabric4@fabric4,
+          ipvlan-fabric5@fabric5,
+          ipvlan-fabric6@fabric6,
+          ipvlan-fabric7@fabric7
+    spec:
+      nodeSelector: { doks.digitalocean.com/gpu-brand: amd }
+      tolerations:
+        - { key: amd.com/gpu, operator: Exists, effect: NoSchedule }
+      # gpus 是 Pod spec 内部引用名——不进集群、可跨 YAML 重名
+      resourceClaims:
+        - name: gpus
+          resourceClaimTemplateName: gpu-claim-2345-template
+      volumes:
+        - name: hf-cache
+          hostPath: { path: /root/.cache/huggingface, type: DirectoryOrCreate }
+        - name: mnt-ds
+          hostPath: { path: /mnt/ds, type: Directory }
+        - name: dshm
+          emptyDir: { medium: Memory, sizeLimit: 128Gi }
+      containers:
+        - name: server
+          image: vllm/vllm-openai-rocm:v0.21.0
+          imagePullPolicy: Always
+          ports:
+            - { containerPort: 8000, name: http }
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+             set -ex
+             apt update && apt install -y iproute2 iputils-ping infiniband-diags ibverbs-utils
+             # TP=4 对应点名的 4 块卡（GPU 2/3/4/5，跨 NUMA）
+             vllm serve Qwen/Qwen3-8B \
+                --no-enable-prefix-caching \
+                --tensor-parallel-size 4 \
+                --host 0.0.0.0
+             exec sleep infinity
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]
+          volumeMounts:
+            - { name: hf-cache, mountPath: /root/.cache/huggingface }
+            - { name: mnt-ds, mountPath: /shared, mountPropagation: HostToContainer }
+            - { name: dshm, mountPath: /dev/shm }
+          resources:
+            # RDMA 仍是 device-plugin 额度（只写 limits 即可，扩展资源 requests≡limits）
+            limits:
+              rdma/fabric0: 10
+              rdma/fabric1: 10
+              rdma/fabric2: 10
+              rdma/fabric3: 10
+              rdma/fabric4: 10
+              rdma/fabric5: 10
+              rdma/fabric6: 10
+              rdma/fabric7: 10
+            claims:
+              - name: gpus

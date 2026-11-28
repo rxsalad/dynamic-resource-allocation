@@ -65,7 +65,7 @@ kubectl apply -f ~/work/access/ssh-key-installer.yaml
 
 集群状态：
 
-- 集群 ID：`04a1180a-7e8a-4e50-bd53-e0b4bfb2bf88`，sfo2，v1.37.2-do.0，running
+- 集群：sfo2，v1.37.2-do.0，running
 - 节点 3/3 Ready：
 
 | 节点 | 内网 IP | 公网 IP | 说明 |
@@ -111,10 +111,10 @@ metadata:
 
 挂载后 Pod 内可直接看到对应的物理网卡（如 `fabric0`），可在其上配置 RoCE 通信。
 
-SSH 登录节点（公钥已安装）：
+SSH 登录节点（公钥已安装；IP 以 `kubectl get node -o wide` 实时查询为准）：
 
 ```bash
-ssh root@159.65.103.166   # GPU 节点
+ssh root@<GPU节点公网IP>
 ```
 
 ### 1.5 GPU 节点标签与污点分析
@@ -323,7 +323,7 @@ mlx5_0-7       ← 8 个 RDMA 设备（rdma/fabric0-7 设备插件分配）
 
 [↑ 返回目录](#目录)
 
-方法：Pod 内观测 + SSH 登录 GPU 节点（`ssh root@159.65.103.166`，IP 为 2026-11-23 快照，重建后以 `kubectl get node -o wide` 为准）交叉验证，从 K8s API 一直追到内核设备号。
+方法：Pod 内观测 + SSH 登录 GPU 节点（IP 以 `kubectl get node -o wide` 实时查询为准）交叉验证，从 K8s API 一直追到内核设备号。
 
 阅读指引：**先看 [5.7 四条链路总览](#57-四条链路总览)拿结论，再按链展开**。5.2/5.3 的组件链分**上报**（事前自下而上建账本，与 Pod 无关）和**使用**（事时自上而下取设备注入）两条线；5.4/5.5 无上报环节（annotation/挂载自选自得），只有使用线。相邻组件不一定直接调用，kubelet/API Server 的中转位置在图上如实出现。
 
@@ -497,7 +497,7 @@ kubelet ──挂载请求──→ containerd ──bind mount──→ runc（
 
 ### 5.6 是否使用 CDI 接口？（实测：未使用）
 
-CDI（Container Device Interface）是让"驱动定义设备注入规格、runtime 按规格展开"的标准接口。本集群实测**设备类注入（GPU/RDMA）都没走 CDI**（Fabric/存储本就无设备注入环节），四条证据：
+CDI（Container Device Interface）是让"驱动定义设备注入规格、runtime 按规格展开"的标准——注意它**约定的是文件格式与存放位置（`/etc/cdi` 等），不是 socket 调用接口**：驱动写 spec 文件，runtime 读文件展开，双方无交互。本集群实测**设备类注入（GPU/RDMA）都没走 CDI**（Fabric/存储本就无设备注入环节），四条证据：
 
 | 检查项 | 实测结果 | 含义 |
 |---|---|---|
